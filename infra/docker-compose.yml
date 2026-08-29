@@ -1,0 +1,92 @@
+# infra/docker-compose.yml — 6-node Redis Cluster lab (3 primary + 3 replica).
+#
+# NOT EXECUTED. No Docker daemon was available in the environment that
+# wrote this file (confirmed: no network, no docker binary reachable).
+# This is a starting skeleton matching the architecture document's
+# "PHASE 3 / Gate 2" requirements (CLUSTER INFO deterministic readiness,
+# hash-tag colocation, MOVED/CROSSSLOT testing) — run it, watch it fail in
+# whatever way real Docker/Redis fails, and fix forward from real output.
+# Do not treat the mere existence of this file as "cluster verified."
+#
+# No top-level `version:` key: Compose Spec v2+ treats it as obsolete and
+# ignores it with a warning (confirmed by BASELINE_VERIFICATION.md running
+# `docker compose config` against an earlier revision of this file) — the
+# file version is inferred from the schema used, so it's simply omitted
+# here rather than carrying a field that only produces a warning.
+
+x-redis-common: &redis-common
+  image: redis:7-alpine
+  command: >
+    redis-server
+    --cluster-enabled yes
+    --cluster-config-file /data/nodes.conf
+    --cluster-node-timeout 5000
+    --appendonly yes
+    --appendfsync everysec
+    --protected-mode no
+  networks:
+    - nova-redis-net
+
+services:
+  redis-1:
+    <<: *redis-common
+    container_name: redis-1
+    ports: ["7001:6379"]
+    volumes: ["redis-1-data:/data"]
+
+  redis-2:
+    <<: *redis-common
+    container_name: redis-2
+    ports: ["7002:6379"]
+    volumes: ["redis-2-data:/data"]
+
+  redis-3:
+    <<: *redis-common
+    container_name: redis-3
+    ports: ["7003:6379"]
+    volumes: ["redis-3-data:/data"]
+
+  redis-4:
+    <<: *redis-common
+    container_name: redis-4
+    ports: ["7004:6379"]
+    volumes: ["redis-4-data:/data"]
+
+  redis-5:
+    <<: *redis-common
+    container_name: redis-5
+    ports: ["7005:6379"]
+    volumes: ["redis-5-data:/data"]
+
+  redis-6:
+    <<: *redis-common
+    container_name: redis-6
+    ports: ["7006:6379"]
+    volumes: ["redis-6-data:/data"]
+
+  cluster-init:
+    image: redis:7-alpine
+    depends_on:
+      - redis-1
+      - redis-2
+      - redis-3
+      - redis-4
+      - redis-5
+      - redis-6
+    networks:
+      - nova-redis-net
+    entrypoint: ["/bin/sh", "/cluster-init.sh"]
+    volumes:
+      - ./cluster-init.sh:/cluster-init.sh:ro
+
+networks:
+  nova-redis-net:
+    driver: bridge
+
+volumes:
+  redis-1-data:
+  redis-2-data:
+  redis-3-data:
+  redis-4-data:
+  redis-5-data:
+  redis-6-data:

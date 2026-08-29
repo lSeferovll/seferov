@@ -1,0 +1,94 @@
+# deploy/torrc — Tor configuration for the nova-gateway hidden service.
+#
+# NOT EXECUTED (no Tor daemon / network available in the environment that
+# wrote this — see KNOWN_LIMITATIONS.md). Review every line against your
+# installed Tor version's current torrc(5) man page before using it; Tor's
+# config syntax has been stable for years but "unexecuted" means exactly
+# that — verify it starts cleanly (`tor -f deploy/torrc --verify-config`)
+# before relying on it.
+
+## --- Core hidden service ----------------------------------------------------
+
+# Where Tor stores this hidden service's keys and hostname. Must be a
+# directory only Tor's user can read (mode 700) — Tor will refuse to start
+# otherwise. THIS DIRECTORY IS THE SERVICE'S IDENTITY: back it up offline,
+# encrypted, the moment it's created, and NEVER let it appear in any git
+# repository, backup snapshot that leaves the server, or log.
+HiddenServiceDir /var/lib/tor/nova_gateway/
+
+# Maps the onion service's public port 80 to nova-gateway's loopback-only
+# listener. Only 127.0.0.1:8787 — matching gateway/main.go's listenAddr —
+# should ever be the target here.
+HiddenServicePort 80 127.0.0.1:8787
+
+# Force Tor v3 onion services only (v2 is long deprecated/removed from
+# current Tor anyway, but stating it explicitly documents the intent).
+HiddenServiceVersion 3
+
+## --- Restrict who can even discover the service ------------------------------
+#
+# Client authorization (Tor v3) requires connecting clients to possess a
+# private x25519 key matching one of the public keys you authorize below,
+# BEFORE they can even complete a rendezvous with the service — an
+# unauthorized Tor user cannot reach this .onion address at all, not even
+# to get a connection-refused. This is a genuinely valuable extra layer
+# ABOVE the proof-of-work gate in gateway/main.go: PoW limits abuse from
+# clients who can already reach the service; client auth controls who can
+# reach it in the first place.
+#
+# No separate torrc directive is needed to enable this — Tor (0.4.x+)
+# auto-detects it from directory contents. To use it:
+#   1. mkdir -p /var/lib/tor/nova_gateway/authorized_clients
+#   2. generate an x25519 keypair per authorized client (see your Tor
+#      release's tools, e.g. `tor --keygen-format` or a third-party
+#      "onion client auth" keygen — verify the exact current command
+#      against your installed Tor version's documentation, this changes
+#      between releases and was not fetchable to confirm here)
+#   3. place each client's PUBLIC key as
+#      /var/lib/tor/nova_gateway/authorized_clients/<name>.auth
+#   4. give each client their PRIVATE key out-of-band (never over this
+#      same channel — that would defeat the point) to configure in their
+#      own Tor client's ClientOnionAuthDir
+#
+# If you deliberately want the service reachable by ANY Tor user (a public
+# service rather than a private/allowlisted one), skip this section
+# entirely — leave authorized_clients/ absent and the service works as a
+# normal open onion service.
+
+## --- Tor's own onion-service DoS defense (defense in depth ABOVE the app-level PoW) --
+#
+# Since Tor 0.4.7-ish (proposal 327), onion services can require their own
+# proof-of-work on introduction requests, mitigating INTRODUCTION-POINT
+# flooding — a layer BELOW gateway/main.go's PoW, which only sees traffic
+# that already made it through Tor's rendezvous. This is real, valuable,
+# defense-in-depth against a different attack surface than the
+# application-level PoW (pow.go) — verify the exact directive names/syntax
+# against your installed Tor version's torrc(5) man page; this could not be
+# confirmed live (no Tor/network available while writing it):
+#
+# HiddenServicePoWDefensesEnabled 1
+# HiddenServicePoWQueueRate 250
+# HiddenServicePoWQueueBurst 2500
+
+## --- Metadata-conscious logging -----------------------------------------------
+
+# Never log full addresses in Tor's own logs (redacts the last two octets
+# of IPv4 / a chunk of IPv6 in log lines that would otherwise contain them).
+SafeLogging 1
+
+# Keep Tor's own log at a level that doesn't record per-connection detail
+# by default. Raise to `info`/`debug` only for active troubleshooting, and
+# treat any such log as sensitive while it exists.
+Log notice file /var/log/tor/notices.log
+
+## --- Isolation from any OTHER Tor usage on this same host ---------------------
+#
+# If this host runs a client SocksPort too (e.g. for outbound calls this
+# service itself makes), give it its own isolated SocksPort rather than
+# sharing one used for anything else, so circuits built for unrelated
+# purposes can't end up correlated by sharing a SOCKS session:
+# SocksPort 127.0.0.1:9060 IsolateDestAddr IsolateDestPort
+#
+# (nova-client, on a SEPARATE machine, has its own client-side torrc
+# recommendation — see DEPLOY.md's "Client-side Tor settings" section for
+# IsolateSOCKSAuth-based stream isolation between conversations.)
