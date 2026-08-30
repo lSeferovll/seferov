@@ -1,0 +1,71 @@
+# deploy/systemd/nova-gateway.service — hardened systemd unit.
+#
+# NOT EXECUTED (no systemd/Docker available in the environment that wrote
+# it). Install to /etc/systemd/system/nova-gateway.service, adjust paths,
+# then `systemctl daemon-reload && systemctl enable --now nova-gateway`.
+#
+# The sandboxing directives below (ProtectSystem, PrivateTmp, etc.) are
+# defense-in-depth: if the gateway process itself is ever compromised
+# (e.g. an unforeseen bug), they limit what it can read/write/see on the
+# host, which matters for an anonymity-focused service more than most —
+# reducing what a compromised process could exfiltrate (host identity,
+# other services' data, kernel info useful for further attacks) also
+# reduces secondary metadata-leak risk beyond the application layer.
+
+[Unit]
+Description=Nova E2EE gateway (Tor-only, loopback-bound)
+After=network.target tor@nova.service
+Requires=tor@nova.service
+
+[Service]
+Type=simple
+ExecStart=/opt/nova/bin/nova-gateway
+Restart=on-failure
+RestartSec=5
+
+# --- Least privilege -----------------------------------------------------
+User=nova-gateway
+Group=nova-gateway
+NoNewPrivileges=yes
+
+# --- Filesystem sandboxing -------------------------------------------------
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/nova
+# The gateway is designed to hold NO persistent plaintext state (see
+# core.go's package doc and Zeroize note) — it should need no writable
+# directory at all beyond what Go's runtime itself requires (e.g. none,
+# typically). If a future version needs a writable path (once wired to
+# the Redis DLQ layer, for instance), add it explicitly here rather than
+# loosening ProtectSystem/ProtectHome broadly.
+
+# --- Network restriction ---------------------------------------------------
+# The gateway itself only needs to bind 127.0.0.1 and never dial out —
+# it doesn't need outbound network access at all in this design (it never
+# calls another service directly; Tor handles all external reachability
+# via the hidden service mapping). Restricting address families defends
+# against a compromised process trying to open unexpected connections.
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+
+# --- Kernel/capability restriction ------------------------------------------
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# --- Resource limits (basic DoS containment for the process itself) --------
+LimitNOFILE=4096
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

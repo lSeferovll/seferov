@@ -1,0 +1,140 @@
+(*
+  Nova v1.5.3 — ProVerif symbolic model of X3DH key agreement.
+
+  WHAT CHANGED vs. the prior version: the prior model declared events
+  (alice_initiates / bob_accepts) that were never emitted by any process —
+  there were no processes at all, no DH computation, no message flow. Its
+  injective-agreement query was true only because it was vacuously
+  satisfied (no trace could ever reach BobAccepted). This version adds
+  actual Alice/Bob processes that perform the X3DH Diffie-Hellman
+  computation and only emit their events at the point a master secret is
+  actually derived, so the queries below are checking something real.
+
+  HONESTY NOTE: this file was authored without access to a `proverif`
+  binary in the environment that produced it (none was installed and the
+  network was unavailable to fetch one). The syntax follows the ProVerif
+  2.x manual as I know it, and the protocol logic was hand-verified against
+  the Diffie-Hellman commutativity equation below (see the worked-through
+  DH1/DH2/DH3 equality argument in ratchet/x3dh comments). It has NOT been
+  executed. Run `proverif formal/nova_v1_5_3.pv` and fix whatever the real
+  tool reports before treating this as a proof. The CI workflow in this
+  package is configured to do exactly that on every push.
+
+  KNOWN SIMPLIFICATION: the one-time-prekey (4th DH / DH4) path is omitted
+  here for a first correct pass. Extending Bob_Respond with an OPK follows
+  the same pattern as the SPK term and is tracked in KNOWN_LIMITATIONS.md.
+*)
+
+free c: channel.
+
+type skey.   (* Ed25519-style signing private key *)
+type pkey.   (* Ed25519-style signing public key *)
+type dhpriv.
+type dhpub.
+type sig.
+type key.
+
+(* --- Diffie-Hellman --- *)
+const g: dhpub.
+fun dhpub_of(dhpriv): dhpub.
+fun dh(dhpriv, dhpub): key.
+equation forall x: dhpriv, y: dhpriv;
+  dh(x, dhpub_of(y)) = dh(y, dhpub_of(x)).
+
+(* --- Signatures --- *)
+fun pk(skey): pkey.
+fun sign(skey, bitstring): sig.
+fun checksign(sig, pkey, bitstring): bool.
+reduc forall sk: skey, m: bitstring;
+  checksign(sign(sk, m), pk(sk), m) = true.
+
+(* --- KDF (abstracted as a free function on the concatenated DH outputs) --- *)
+fun hkdf(bitstring, bitstring): key.
+fun kdf_input3(key, key, key): bitstring.
+
+(* --- Symmetric encryption, used only so we can ask "can the attacker read
+   a message sent under the derived master secret?" --- *)
+fun senc(bitstring, key): bitstring.
+reduc forall m: bitstring, k: key; sdec(senc(m, k), k) = m.
+
+(* --- Domain-separation payload builders (mirrors Go's canonicalTranscript
+   for the ID/SPK binding signatures) --- *)
+fun bind_id(dhpub): bitstring.
+fun bind_spk(dhpub): bitstring.
+
+(* --- Events, emitted only at the point real key agreement happens --- *)
+event AliceSentInit(pkey, pkey, key).
+event BobAccepted(pkey, pkey, key).
+event BobRegisteredSPK(pkey, dhpub).
+
+(* --- Security queries --- *)
+free secretPayload: bitstring [private].
+
+(* 1. Secrecy: can the attacker ever learn a message sent under a master
+   secret that Bob actually derived and committed to? *)
+query attacker(secretPayload).
+
+(* 2. Injective agreement: whenever Bob accepts a session with a given
+   master secret, some Alice process must have initiated that exact
+   session first, and at most one Bob acceptance corresponds to it. *)
+query skA: pkey, skB: pkey, m: key;
+  inj-event(BobAccepted(skA, skB, m)) ==> inj-event(AliceSentInit(skA, skB, m)).
+
+(* ===================== Bob: publish identity + SPK ===================== *)
+let BobRegister(bobSigSK: skey, bobDhSk: dhpriv, spkPriv: dhpriv) =
+  let spkPub = dhpub_of(spkPriv) in
+  let spkSig = sign(bobSigSK, bind_spk(spkPub)) in
+  event BobRegisteredSPK(pk(bobSigSK), spkPub);
+  out(c, (pk(bobSigSK), dhpub_of(bobDhSk), spkPub, spkSig));
+  0.
+
+(* ===================== Bob: X3DH responder ===================== *)
+let BobRespond(bobSigSK: skey, bobDhSk: dhpriv, spkPriv: dhpriv) =
+  in(c, (aliceSigPub: pkey, aliceDhPub: dhpub, ekA: dhpub));
+  let dh1 = dh(spkPriv, aliceDhPub) in
+  let dh2 = dh(bobDhSk, ekA) in
+  let dh3 = dh(spkPriv, ekA) in
+  let ikm = kdf_input3(dh1, dh2, dh3) in
+  let masterSecret = hkdf(ikm, bind_id(ekA)) in
+  event BobAccepted(aliceSigPub, pk(bobSigSK), masterSecret);
+  out(c, senc(secretPayload, masterSecret));
+  0.
+
+(* ===================== Alice: X3DH initiator ===================== *)
+let AliceInit(aliceSigSK: skey, aliceDhSk: dhpriv) =
+  in(c, (bobSigPub: pkey, bobDhPub: dhpub, spkPub: dhpub, spkSig: sig));
+  if checksign(spkSig, bobSigPub, bind_spk(spkPub)) = true then
+  new ekPriv: dhpriv;
+  let ekPub = dhpub_of(ekPriv) in
+  let dh1 = dh(aliceDhSk, spkPub) in
+  let dh2 = dh(ekPriv, bobDhPub) in
+  let dh3 = dh(ekPriv, spkPub) in
+  let ikm = kdf_input3(dh1, dh2, dh3) in
+  let masterSecret = hkdf(ikm, bind_id(ekPub)) in
+  event AliceSentInit(pk(aliceSigSK), bobSigPub, masterSecret);
+  out(c, (pk(aliceSigSK), dhpub_of(aliceDhSk), ekPub));
+  0.
+
+(* ===================== Main process ===================== *)
+process
+  new aliceSigSK: skey;
+  new aliceDhSk: dhpriv;
+  new bobSigSK: skey;
+  new bobDhSk: dhpriv;
+  new spkPriv: dhpriv;
+  ( !BobRegister(bobSigSK, bobDhSk, spkPriv)
+  | !BobRespond(bobSigSK, bobDhSk, spkPriv)
+  | !AliceInit(aliceSigSK, aliceDhSk) )
+
+(*
+  WHAT THIS MODEL DOES NOT PROVE (stated plainly, not left implicit):
+  checksign(...) verifies that bobSigPub is internally consistent with the
+  received SPK signature — it does not, and cannot, prove bobSigPub belongs
+  to a specific real-world "Bob". An attacker running their own AliceInit
+  session against their own freshly-generated identity will pass this
+  model's checks just fine, because the model has no notion of a
+  real-world-identity binding beyond the keys themselves. That gap is
+  handled at the application layer by identity.go's TrustStore (TOFU
+  pinning), which is out of scope for a symbolic protocol model and would
+  need its own separate analysis if formalized.
+*)

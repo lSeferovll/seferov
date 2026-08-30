@@ -1,0 +1,158 @@
+theory Nova_v1_5_3
+begin
+
+builtins: diffie-hellman, hashing, signing, symmetric-encryption
+
+/*
+  Nova v1.5.3 — Tamarin model of X3DH key agreement (SPK path; OPK is a
+  straightforward extension of the same pattern, tracked as a follow-up —
+  see KNOWN_LIMITATIONS.md).
+
+  WHAT CHANGED vs. the prior version, concretely:
+    - Every rule now has a complete [premises] --[actions]-> [conclusions]
+      form. The prior version had rules that stopped after the action-fact
+      list with no "-->" arrow and no conclusion at all.
+    - No literal HTML-escaped "-&gt;" text (the prior file contained one,
+      which is proof it was never run through a real parser).
+    - No stray backticks glued onto variable names (`$A style corruption).
+    - The injective_agreement lemma references RunningAlice(...), and
+      Alice_Send_Init now actually emits that event — the prior version's
+      lemma referenced an event no rule ever produced.
+    - Every variable used is either Fr()-bound, a public name ($X), or
+      bound by pattern-matching against an earlier fact/message — checked
+      by hand rule-by-rule.
+
+  HONESTY NOTE: authored without access to a tamarin-prover binary in the
+  environment that produced it (none installed, no network to fetch one).
+  Run `tamarin-prover formal/nova_v1_5_3.spthy --prove` and fix whatever
+  the real tool reports before trusting this as a proof. CI is configured
+  to do exactly that.
+*/
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+/*
+  NOTE (fixing a genuine mistake I caught while writing this): Tamarin has
+  no top-level `free ... [private]` declaration the way ProVerif does —
+  that syntax belongs to the .pv file, not .spthy. An unguessable per-
+  session payload in Tamarin is instead generated with Fr(...) inside the
+  rule that uses it, which is what Bob_Accept_Init does below
+  (Fr(~secretPayload)).
+*/
+
+rule Register_Bob_Identity:
+  [ Fr(~bobSigSk), Fr(~bobDhSk) ]
+  --[ RegisterIdentity($Bob, ~bobSigSk, ~bobDhSk) ]->
+  [ !LtkSig($Bob, ~bobSigSk),
+    !LtkDh($Bob, ~bobDhSk),
+    !Pk($Bob, pk(~bobSigSk)),
+    !PkDh($Bob, 'g'^~bobDhSk),
+    Out(<pk(~bobSigSk), 'g'^~bobDhSk>)
+  ]
+
+rule Register_Bob_SPK:
+  [ !LtkSig($Bob, ~bobSigSk), Fr(~spkPriv) ]
+  --[ RegisterSPK($Bob, ~spkPriv) ]->
+  [ !SpkPriv($Bob, ~spkPriv),
+    !SpkPub($Bob, 'g'^~spkPriv, sign('g'^~spkPriv, ~bobSigSk)),
+    Out(<'g'^~spkPriv, sign('g'^~spkPriv, ~bobSigSk)>)
+  ]
+
+rule Register_Alice_Identity:
+  [ Fr(~aliceSigSk), Fr(~aliceDhSk) ]
+  --[ RegisterIdentity($Alice, ~aliceSigSk, ~aliceDhSk) ]->
+  [ !LtkSig($Alice, ~aliceSigSk),
+    !LtkDh($Alice, ~aliceDhSk),
+    !Pk($Alice, pk(~aliceSigSk)),
+    !PkDh($Alice, 'g'^~aliceDhSk),
+    Out(<pk(~aliceSigSk), 'g'^~aliceDhSk>)
+  ]
+
+// Alice fetches Bob's published (identity, SPK, SPK signature) bundle and
+// sends the X3DH init message: her own identity DH public key and a fresh
+// ephemeral DH public key. She verifies the SPK signature before using it
+// (Eq(...) against the `signing` builtin's verify/3, enforced by the
+// Equality restriction above) — this is the formal-model counterpart of
+// VerifySignedPreKey in prekeys.go.
+rule Alice_Send_Init:
+  let ekPub = 'g'^~ekPriv
+      dh1   = spkPub^~aliceDhSk
+      dh2   = bobDhPub^~ekPriv
+      dh3   = spkPub^~ekPriv
+      masterSecret = h(<'NOVA/1.5.3/X3DH/MASTER', dh1, dh2, dh3>)
+  in
+  [ !LtkDh($Alice, ~aliceDhSk),
+    !Pk($Bob, bobSigPub),
+    !PkDh($Bob, bobDhPub),
+    In(<spkPub, spkSig>),
+    Fr(~ekPriv)
+  ]
+  --[ Eq(verify(spkSig, spkPub, bobSigPub), true),
+      RunningAlice($Alice, $Bob, masterSecret)
+    ]->
+  [ Out(<'g'^~aliceDhSk, ekPub>) ]
+
+// Bob receives Alice's init message and independently derives the same
+// masterSecret via the Diffie-Hellman commutativity equation built into
+// the diffie-hellman builtin: (g^x)^y = (g^y)^x = g^(x*y). This is the
+// same DH1/DH2/DH3 equality argument documented in x3dh.go, expressed
+// here as executable Tamarin terms rather than asserted in prose.
+rule Bob_Accept_Init:
+  let dh1 = ~spkPriv^aliceDhPub
+      dh2 = ~bobDhSk^ekPub
+      dh3 = ~spkPriv^ekPub
+      masterSecret = h(<'NOVA/1.5.3/X3DH/MASTER', dh1, dh2, dh3>)
+  in
+  [ !LtkDh($Bob, ~bobDhSk),
+    !SpkPriv($Bob, ~spkPriv),
+    In(<aliceDhPub, ekPub>),
+    Fr(~secretPayload)
+  ]
+  --[ CommitBob($Bob, $Alice, masterSecret),
+      Secret(~secretPayload)
+    ]->
+  [ Out(senc(~secretPayload, masterSecret)) ]
+
+lemma executable:
+  // Sanity check first: is there even a trace where Bob accepts at all?
+  // This is the direct fix for the prior model's core problem — a query
+  // can be "proved" trivially if no trace ever reaches the event it talks
+  // about. Checking executability catches that class of false confidence
+  // before trusting any secrecy/agreement lemma below.
+  exists-trace
+  "Ex a b m #i. CommitBob(a, b, m) @ i"
+
+lemma injective_agreement:
+  all-traces
+  "All bob alice m #i.
+      CommitBob(bob, alice, m) @ i
+      ==> (Ex #j. RunningAlice(alice, bob, m) @ j & j < i)
+          & (All bob2 alice2 #i2.
+               CommitBob(bob2, alice2, m) @ i2 ==> #i2 = #i)"
+
+lemma master_secret_secrecy:
+  all-traces
+  "All bob alice m #i.
+      CommitBob(bob, alice, m) @ i ==> not (Ex #k. K(m) @ k)"
+
+lemma application_payload_secrecy:
+  // The stronger, application-relevant claim: not just "the master secret
+  // is unknown to the attacker" in the abstract, but "a real message sent
+  // under it stays confidential."
+  all-traces
+  "All s #i. Secret(s) @ i ==> not (Ex #k. K(s) @ k)"
+
+/*
+  WHAT THIS MODEL DOES NOT PROVE, stated plainly: the Eq(verify(...), true)
+  check in Alice_Send_Init confirms the SPK signature is internally
+  consistent with bobSigPub — it does not and cannot prove bobSigPub
+  belongs to a specific real-world "Bob". An attacker who registers their
+  own fresh identity via Register_Bob_Identity/Register_Bob_SPK is, by
+  construction, a perfectly valid protocol participant in this model. Real-
+  world identity authenticity is handled at the application layer
+  (identity.go's TrustStore, trust-on-first-use pinning) and is out of
+  scope for this symbolic protocol model.
+*/
+
+end
